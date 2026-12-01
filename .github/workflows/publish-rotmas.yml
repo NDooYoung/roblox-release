@@ -1,0 +1,145 @@
+# Publish Rotmas (claude-mailbox#43, step 5). STAGED HERE ONLY: CT 130's token can't push
+# .github/workflows/. Noah copies this file to `.github/workflows/publish-rotmas.yml` on `main` of the
+# public repo NDooYoung/roblox-release (workflow only, no game code). Setup: tools/github/SETUP.md.
+#
+# The gate: environment `live-rotmas` has Noah as required reviewer and deploys from `main` only, so
+# its secrets reach the job only after he taps Approve. The logs are public: nothing below prints
+# code, commit subjects or response headers.
+#
+# Uses no third-party actions at all (nothing to pin): plain shell on the runner, and the tools are
+# downloaded from their official GitHub releases with the SHA-256 checked.
+name: Publish Rotmas
+run-name: Publish Rotmas ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag in NDooYoung/rotmas to publish (rotmas-vN)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and check only, no publish"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-rotmas
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: live-rotmas
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      SOURCE_REPO: NDooYoung/rotmas
+      UNIVERSE_ID: "10778049902"
+      PLACE_ID: "80726351446075"
+      ROJO_VERSION: 7.7.1
+      ROJO_ZIP_SHA256: 00feb4fa0829a1dd72b49df2639da519a352bfe13cadcd83969e2ba2bb5693c4
+      LUNE_VERSION: 0.11.1
+      LUNE_ZIP_SHA256: 39859282ce677fce19e6eb45c37596a90a25c324c95b4e7e02d428b6cae294a1
+      WALLY_VERSION: 0.3.2
+      # Wally's release has no published digest; this is the binary inside wally-v0.3.2-linux.zip,
+      # the same file CT 130 installed by hand.
+      WALLY_BIN_SHA256: 97aac6fe084b6594d8c37875f19920a19e13b085184b33f988c66cc01973470d
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the tag
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^rotmas-v[0-9]+$ ]]; then
+            echo "::error::tag must look like rotmas-v12"
+            exit 1
+          fi
+          echo "tag: $TAG"
+
+      - name: Fetch the tag (quiet)
+        env:
+          READ_TOKEN: ${{ secrets.ROTMAS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$READ_TOKEN" ]; then
+            echo "::error::secret ROTMAS_READ_TOKEN is missing in environment live-rotmas"
+            exit 1
+          fi
+          AUTH=$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          git init -q src
+          cd src
+          git -c http.extraHeader="Authorization: Basic $AUTH" fetch -q --no-tags --depth 1 \
+            "https://github.com/$SOURCE_REPO.git" "refs/tags/$TAG:refs/tags/$TAG"
+          git -c advice.detachedHead=false checkout -q "refs/tags/$TAG"
+          echo "commit: $(git rev-parse --short=12 HEAD)"
+
+      - name: Install Rojo, Wally and Lune (SHA-256 checked)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/dl"
+          get() { curl -fsSL --retry 3 -o "$1" "$2"; }
+          get rojo.zip "https://github.com/rojo-rbx/rojo/releases/download/v$ROJO_VERSION/rojo-$ROJO_VERSION-linux-x86_64.zip"
+          get lune.zip "https://github.com/lune-org/lune/releases/download/v$LUNE_VERSION/lune-$LUNE_VERSION-linux-x86_64.zip"
+          get wally.zip "https://github.com/UpliftGames/wally/releases/download/v$WALLY_VERSION/wally-v$WALLY_VERSION-linux.zip"
+          echo "$ROJO_ZIP_SHA256  rojo.zip" | sha256sum -c --quiet
+          echo "$LUNE_ZIP_SHA256  lune.zip" | sha256sum -c --quiet
+          unzip -q -o rojo.zip -d "$RUNNER_TEMP/bin"
+          unzip -q -o lune.zip -d "$RUNNER_TEMP/bin"
+          unzip -q -o wally.zip -d "$RUNNER_TEMP/bin"
+          echo "$WALLY_BIN_SHA256  $RUNNER_TEMP/bin/wally" | sha256sum -c --quiet
+          chmod +x "$RUNNER_TEMP/bin/rojo" "$RUNNER_TEMP/bin/lune" "$RUNNER_TEMP/bin/wally"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "tools: rojo $ROJO_VERSION, lune $LUNE_VERSION, wally $WALLY_VERSION"
+
+      - name: Build
+        working-directory: src
+        run: |
+          set -euo pipefail
+          wally install > "$RUNNER_TEMP/wally.log" 2>&1 || { echo "::error::wally install failed"; tail -n 3 "$RUNNER_TEMP/wally.log"; exit 1; }
+          rojo build -o "$RUNNER_TEMP/Rotmas.rbxl" > "$RUNNER_TEMP/rojo.log" 2>&1 || { echo "::error::rojo build failed"; exit 1; }
+          echo "build: $(stat -c %s "$RUNNER_TEMP/Rotmas.rbxl") bytes"
+
+      - name: Parity check
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if lune run tools/place_parity.luau check "$RUNNER_TEMP/Rotmas.rbxl" > "$RUNNER_TEMP/parity.log" 2>&1; then
+            echo "parity: build matches tools/parity/manifest.json"
+          else
+            echo "::error::$(grep -m1 -E '^parity: [0-9]+ difference' "$RUNNER_TEMP/parity.log" || echo 'parity check failed') (run the check on the tag locally for details)"
+            exit 1
+          fi
+
+      - name: Publish
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: built and checked $TAG, not published"
+            exit 0
+          fi
+          if [ -z "$ROBLOX_API_KEY" ]; then
+            echo "::error::not published: no ROBLOX_API_KEY in environment live-rotmas yet (tick 'Build and check only' for a dry run)"
+            exit 1
+          fi
+          URL="https://apis.roblox.com/universes/v1/$UNIVERSE_ID/places/$PLACE_ID/versions?versionType=Published"
+          CODE=$(curl -sS -o "$RUNNER_TEMP/resp.json" -w '%{http_code}' -X POST "$URL" \
+            -H "x-api-key: $ROBLOX_API_KEY" -H "Content-Type: application/octet-stream" \
+            --data-binary "@$RUNNER_TEMP/Rotmas.rbxl")
+          if [[ "$CODE" != 2* ]]; then
+            MSG=$(jq -r '.message // .errors[0].message // empty' "$RUNNER_TEMP/resp.json" 2>/dev/null | head -c 200 || true)
+            echo "::error::publish failed: HTTP $CODE ${MSG}"
+            exit 1
+          fi
+          VERSION=$(jq -r '.versionNumber // empty' "$RUNNER_TEMP/resp.json")
+          echo "published $TAG as place version ${VERSION:-unknown}"
+          echo "### Published $TAG as place version ${VERSION:-unknown}" >> "$GITHUB_STEP_SUMMARY"
